@@ -1,0 +1,32 @@
+{
+  "fitted_at": "2026-12-12 08:23 UTC",
+  "fingerprint": "a09755c4b7903ff8",
+  "support_lookback": 50,
+  "support_dev_mode": "std",
+  "support_dev_k": 2.0,
+  "n": 16,
+  "mae": 1.3707,
+  "bias": -0.1279,
+  "p90": 2.5562,
+  "reliable": false,
+  "runner_up": [
+    {
+      "lookback": 60,
+      "mode": "downside",
+      "k": 2.0,
+      "mae": 1.4980246094567695
+    },
+    {
+      "lookback": 50,
+      "mode": "downside",
+      "k": 2.0,
+      "mae": 1.7026203685586712
+    },
+    {
+      "lookback": 60,
+      "mode": "std",
+      "k": 2.0,
+      "mae": 1.7960908035994865
+    }
+  ]
+}
