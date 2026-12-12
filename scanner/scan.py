@@ -170,10 +170,13 @@ def main() -> int:
 
     # 최신 거래일 확인 (벤치마크 기준)
     import yfinance as yf
-    bm = yf.download(cfg.BENCHMARK, period="10d", interval="1d",
-                     auto_adjust=False, progress=False)
+    try:
+        bm = yf.download(cfg.BENCHMARK, period="10d", interval="1d",
+                         auto_adjust=False, progress=False)
+    except Exception as e:
+        print(f"벤치마크({cfg.BENCHMARK}) 다운로드 예외 — 중단: {e}"); return 2
     if bm is None or bm.empty:
-        print("벤치마크 다운로드 실패 — 중단"); return 2
+        print(f"벤치마크({cfg.BENCHMARK}) 데이터 없음 — 중단"); return 2
     session = pd.Timestamp(bm.index[-1]).normalize()
     print(f"최신 거래일: {session.date()}  (티커 {len(tickers)}개)")
 
@@ -231,4 +234,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+        print("\n예기치 못한 오류로 중단했습니다. 아래 스택을 그대로 공유하시면 됩니다.\n")
+        traceback.print_exc()
+        raise SystemExit(1)
