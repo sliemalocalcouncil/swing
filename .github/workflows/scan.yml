@@ -1,0 +1,78 @@
+name: BB Swing Scanner
+
+on:
+  schedule:
+    - cron: '47 21 * * 1-5'   # UTC 21:47 = 미국 동부 16:47 (정규장 마감 후). 서머타임 시 20:47로 변경
+  workflow_dispatch:
+    inputs:
+      lookback:
+        description: '최근 N거래일 내 발생 신호까지 포함 (0=확정 당일만)'
+        required: false
+        default: '0'
+      only:
+        description: '특정 티커만 (쉼표 구분, 비우면 전체)'
+        required: false
+        default: ''
+      no_email:
+        description: '메일 발송 생략'
+        type: boolean
+        default: false
+      rebuild_universe:
+        description: '유니버스 재구성'
+        type: boolean
+        default: true
+
+concurrency:
+  group: bb-swing-scan
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: 의존성 설치
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: 스캔
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          ARGS="--lookback ${{ github.event.inputs.lookback || '0' }}"
+          if [ "${{ github.event.inputs.rebuild_universe }}" != "false" ]; then ARGS="$ARGS --rebuild-universe"; fi
+          if [ "${{ github.event.inputs.no_email }}" = "true" ]; then ARGS="$ARGS --no-email"; fi
+          if [ -n "${{ github.event.inputs.only }}" ]; then ARGS="$ARGS --only ${{ github.event.inputs.only }}"; fi
+          echo "실행: python -m scanner.scan $ARGS"
+          python -m scanner.scan $ARGS
+
+      - name: 결과 커밋
+        if: always()
+        run: |
+          git config user.name  "bb-swing-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add -A data/ || true
+          git diff --staged --quiet || git commit -m "scan $(date -u +%Y-%m-%d)"
+          git push || true
+
+      - name: 로그 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-${{ github.run_number }}
+          path: data/
+          retention-days: 30
+          if-no-files-found: ignore
