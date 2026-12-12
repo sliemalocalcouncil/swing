@@ -1,0 +1,77 @@
+name: BB Swing Scanner
+
+on:
+  schedule:
+    - cron: "47 21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "같은 세션 재실행 허용"
+        type: boolean
+        default: false
+      rebuild_universe:
+        description: "유니버스 강제 재구성 (시총 수집, 수 분 소요)"
+        type: boolean
+        default: false
+      no_email:
+        description: "이메일 발송 안 함 (테스트용)"
+        type: boolean
+        default: false
+      recalibrate:
+        description: "지지선 파라미터 강제 재적합"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bb-swing-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: install
+        run: pip install -r requirements.txt
+
+      - name: scan
+        env:
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          python scanner/scan.py \
+            ${{ (inputs.force && '--force') || '' }} \
+            ${{ (inputs.rebuild_universe && '--rebuild-universe') || '' }} \
+            ${{ (inputs.no_email && '--no-email') || '' }} \
+            ${{ (inputs.recalibrate && '--recalibrate') || '' }}
+
+      - name: commit results
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/
+          if git diff --staged --quiet; then
+            echo "no change"
+          else
+            git commit -m "scan: $(date -u +%Y-%m-%d) [skip ci]"
+            git push
+          fi
+
+      - name: upload on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scan-data-${{ github.run_id }}
+          path: data/
+          if-no-files-found: ignore
