@@ -1,0 +1,33 @@
+name: Validate Signals
+
+# 쌓인 신호의 실제 성과를 재검증합니다. 매주 토요일 + 수동.
+# 표본 30건 미만이면 결과를 믿지 마세요.
+
+on:
+  schedule:
+    - cron: '13 23 * * 6'
+  workflow_dispatch:
+    inputs:
+      rejects:
+        description: '탈락분까지 검증 (필터가 버린 게 맞았는지)'
+        type: boolean
+        default: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: 재검증
+        run: |
+          ARGS=""
+          if [ "${{ github.event.inputs.rejects }}" != "false" ]; then ARGS="--rejects"; fi
+          python tools/validate.py $ARGS

@@ -1,0 +1,25 @@
+name: Verify Engine
+
+# 이식한 엔진이 원본 Colab 노트북과 같은 값을 내는지 대조합니다.
+# 수동 실행 전용. 코드를 고친 뒤에는 반드시 한 번 돌려 보세요.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: 오프라인 셀프테스트
+        run: python tools/selftest.py
+      - name: 원본 노트북 11건 대조
+        run: python tools/verify_engine.py --filters
