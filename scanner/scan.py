@@ -1,153 +1,85 @@
 """
-메인 스캔. 조건 통과분 → signals.csv + 이메일, 탈락분 → rejected.csv.
+메인 스캔.
 
-조건 (config.py):
-  1) 강세 다이버전스 (가격 LL + RSI HL), REQUIRE_STRONG 이면 STRONG 만
-  2) buffer = 종가/회귀지지선 - 1  ∈ [BUFFER_MIN, BUFFER_MAX]
-  3) RSI ∈ [RSI_MIN, RSI_MAX]
-  4) COMPRESSION(볼린저 밴드폭 하위 백분위) 아니어야 함
-  5) 쿨다운: 같은 티커 COOLDOWN_DAYS 내 재시그널 금지
+  원본 엔진(engine.compute_signals) → STRONG BULL DIV 신호
+        ↓
+  필터(config [B]): buffer 2~8%, RSI ≥ 35, COMPRESSION 배제
+        ↓
+  BUY → signals.csv + 이메일 / 탈락 → rejected.csv
+
+엔진 로직에는 손대지 않습니다. 이 파일은 고르고 기록하고 알리는 일만 합니다.
 """
 from __future__ import annotations
 import os
 import sys
 import argparse
 import datetime as dt
+from time import sleep
 
 import numpy as np
 import pandas as pd
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import config as cfg          # noqa: E402
-import indicators as ind      # noqa: E402
-import universe as uni_mod    # noqa: E402
-import autocal               # noqa: E402
+if __package__ in (None, ""):   # 직접 실행(python scanner/scan.py) 지원
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    __package__ = "scanner"
 
-SIGNAL_COLS = [
-    "run_date", "session", "ticker", "name", "sector", "src",
-    "close", "support", "buffer_pct", "rsi",
-    "bb_lower", "bb_mid", "bb_upper", "bb_width", "width_pctl", "compression",
-    "div_strong", "div_rsi_gap", "div_sep", "div_p1_date", "div_p2_date",
-    "dollar_vol_20d", "market_cap",
-]
-REJECT_COLS = SIGNAL_COLS + ["reject_reason"]
+from . import config as cfg        # noqa: E402
+from . import engine               # noqa: E402
+from . import universe as uni_mod  # noqa: E402
+from . import notify               # noqa: E402
 
-
-def download(tickers: list[str], days: int) -> dict[str, pd.DataFrame]:
-    import yfinance as yf
-    end = dt.date.today() + dt.timedelta(days=1)
-    start = end - dt.timedelta(days=days)
-    out: dict[str, pd.DataFrame] = {}
-    for i in range(0, len(tickers), cfg.DOWNLOAD_BATCH):
-        batch = tickers[i:i + cfg.DOWNLOAD_BATCH]
-        try:
-            raw = yf.download(batch, start=start, end=end, interval="1d",
-                              auto_adjust=False, group_by="ticker", threads=True,
-                              progress=False, repair=True)
-        except Exception as e:
-            print(f"  배치 실패 {i}: {e}", flush=True)
-            continue
-        if raw is None or raw.empty:
-            continue
-        for t in batch:
-            try:
-                df = raw[t] if isinstance(raw.columns, pd.MultiIndex) else raw
-            except KeyError:
-                continue
-            df = df.dropna(subset=["Close", "Low"])
-            if len(df) >= cfg.MIN_BARS:
-                out[t] = df
-        print(f"  다운로드 {min(i + cfg.DOWNLOAD_BATCH, len(tickers))}/{len(tickers)}", flush=True)
-    return out
+COLS = ["run_date", "session", "ticker", "name", "sector", "sector_rank",
+        "signal_date", "bars_ago", "close", "support", "support_source",
+        "buffer_pct", "rsi", "labels", "engine_cooldown", "confluence",
+        "atr", "tolerance", "downtrend"]
+REJECT_COLS = COLS + ["reject_reason"]
 
 
-def evaluate(t: str, df: pd.DataFrame, meta: dict) -> dict:
-    """한 종목 평가. reject_reason 이 None 이면 BUY."""
-    close, low, vol = df["Close"], df["Low"], df["Volume"]
-    rsi_s = ind.rsi(close, cfg.RSI_PERIOD)
-    bb_lo, bb_mid, bb_up, bb_w = ind.bollinger(close, cfg.BB_PERIOD, cfg.BB_K)
-    src_px = close if getattr(cfg, "SUPPORT_PRICE", "low") == "close" else low
-    sup = ind.regression_support(src_px, cfg.SUPPORT_LOOKBACK, cfg.SUPPORT_DEV_MODE, cfg.SUPPORT_DEV_K)
-
-    c = float(close.iloc[-1])
-    r = float(rsi_s.iloc[-1]) if np.isfinite(rsi_s.iloc[-1]) else float("nan")
-    w = float(bb_w.iloc[-1]) if np.isfinite(bb_w.iloc[-1]) else float("nan")
-    hist_w = bb_w.dropna().tail(cfg.COMPRESSION_LOOKBACK)
-    pctl = float((hist_w <= w).mean() * 100.0) if len(hist_w) >= 30 and np.isfinite(w) else float("nan")
-    compression = bool(np.isfinite(pctl) and pctl <= cfg.COMPRESSION_PCTL)
-    buf = (c / sup - 1.0) * 100.0 if np.isfinite(sup) and sup > 0 else float("nan")
-    dv = ind.dollar_volume(close, vol)
-    div = ind.bullish_divergence(low, rsi_s, cfg)
-
-    row = dict(
-        ticker=t, name=meta.get("name"), sector=meta.get("sector"), src=meta.get("src"),
-        close=round(c, 4), support=round(sup, 4) if np.isfinite(sup) else None,
+def evaluate(row, ticker, meta, sig_date, bars_ago, session) -> dict:
+    close = float(row.Close)
+    sup = float(row.master_support)
+    buf = (close / sup - 1.0) * 100.0 if np.isfinite(sup) and sup > 0 else float("nan")
+    rsi = float(row.RSI)
+    labels = str(row.labels)
+    rec = dict(
+        ticker=ticker, name=meta.get("Name"), sector=meta.get("섹터"),
+        sector_rank=meta.get("섹터순위"),
+        signal_date=str(sig_date.date()), bars_ago=bars_ago,
+        close=round(close, 4), support=round(sup, 4) if np.isfinite(sup) else None,
+        support_source=str(row.support_source),
         buffer_pct=round(buf, 3) if np.isfinite(buf) else None,
-        rsi=round(r, 2) if np.isfinite(r) else None,
-        bb_lower=round(float(bb_lo.iloc[-1]), 4) if np.isfinite(bb_lo.iloc[-1]) else None,
-        bb_mid=round(float(bb_mid.iloc[-1]), 4) if np.isfinite(bb_mid.iloc[-1]) else None,
-        bb_upper=round(float(bb_up.iloc[-1]), 4) if np.isfinite(bb_up.iloc[-1]) else None,
-        bb_width=round(w, 3) if np.isfinite(w) else None,
-        width_pctl=round(pctl, 1) if np.isfinite(pctl) else None,
-        compression=compression,
-        div_strong=bool(div["strong"]) if div else False,
-        div_rsi_gap=round(div["rsi_gap"], 2) if div else None,
-        div_sep=div["sep"] if div else None,
-        div_p1_date=str(div["p1_date"].date()) if div else None,
-        div_p2_date=str(div["p2_date"].date()) if div else None,
-        dollar_vol_20d=round(dv, 0) if np.isfinite(dv) else None,
-        market_cap=meta.get("market_cap"),
-        has_divergence=bool(div),
+        rsi=round(rsi, 2), labels=labels,
+        engine_cooldown=bool(row.can_label), confluence=int(row.confluence),
+        atr=round(float(row.ATR), 4), tolerance=round(float(row.tolerance), 4),
+        downtrend=bool(row.downtrend),
+        session=str(session.date()),
     )
 
-    # ── 필터 순서대로 평가 ──
     reason = None
-    if div is None:
-        reason = "no_divergence"
-    elif cfg.REQUIRE_STRONG and not div["strong"]:
-        reason = f"div_not_strong(gap={div['rsi_gap']:.1f})"
+    if cfg.REQUIRE_ENGINE_COOLDOWN and not bool(row.strong_label):
+        reason = "engine_cooldown_blocked"
     elif not np.isfinite(buf):
         reason = "support_nan"
+    elif cfg.EXCLUDE_COMPRESSION and "COMPRESSION" in labels:
+        reason = "compression"
     elif buf < cfg.BUFFER_MIN:
         reason = f"buffer_low({buf:.2f}%)"
     elif cfg.BUFFER_MAX is not None and buf > cfg.BUFFER_MAX:
         reason = f"buffer_high({buf:.2f}%)"
-    elif not np.isfinite(r):
-        reason = "rsi_nan"
-    elif r < cfg.RSI_MIN:
-        reason = f"rsi_low({r:.1f})"
-    elif cfg.RSI_MAX is not None and r > cfg.RSI_MAX:
-        reason = f"rsi_high({r:.1f})"
-    elif cfg.EXCLUDE_COMPRESSION and compression:
-        reason = f"compression(pctl={pctl:.0f})"
-    elif cfg.MIN_PRICE and c < cfg.MIN_PRICE:
-        reason = f"price_low({c:.2f})"
-    elif cfg.MIN_DOLLAR_VOLUME and np.isfinite(dv) and dv < cfg.MIN_DOLLAR_VOLUME:
-        reason = f"illiquid({dv/1e6:.1f}M)"
-    row["reject_reason"] = reason
-    return row
-
-
-def cooldown_blocked(ticker: str, session: pd.Timestamp) -> bool:
-    if not os.path.exists(cfg.SIGNALS_CSV) or cfg.COOLDOWN_DAYS <= 0:
-        return False
-    try:
-        hist = pd.read_csv(cfg.SIGNALS_CSV, usecols=["session", "ticker"])
-    except Exception:
-        return False
-    h = hist[hist["ticker"] == ticker]
-    if h.empty:
-        return False
-    last = pd.to_datetime(h["session"]).max()
-    return (session - last).days < cfg.COOLDOWN_DAYS
+    elif rsi < cfg.RSI_MIN:
+        reason = f"rsi_low({rsi:.1f})"
+    elif cfg.RSI_MAX is not None and rsi > cfg.RSI_MAX:
+        reason = f"rsi_high({rsi:.1f})"
+    rec["reject_reason"] = reason
+    return rec
 
 
 def append_csv(path: str, rows: list[dict], cols: list[str]) -> None:
     if not rows:
         return
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    df = pd.DataFrame(rows).reindex(columns=cols)
-    df.to_csv(path, mode="a", header=not os.path.exists(path), index=False)
+    pd.DataFrame(rows).reindex(columns=cols).to_csv(
+        path, mode="a", header=not os.path.exists(path), index=False, encoding="utf-8-sig")
 
 
 def main() -> int:
@@ -155,31 +87,17 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="같은 세션 재실행 허용")
     ap.add_argument("--no-email", action="store_true")
     ap.add_argument("--rebuild-universe", action="store_true")
-    ap.add_argument("--recalibrate", action="store_true", help="지지선 파라미터 강제 재적합")
+    ap.add_argument("--lookback", type=int, default=None,
+                    help="신호 나이(거래일). 기본은 config.SIGNAL_LOOKBACK_BARS")
+    ap.add_argument("--only", default="", help="쉼표로 구분한 티커만 스캔 (테스트)")
     args = ap.parse_args()
 
+    lookback = cfg.SIGNAL_LOOKBACK_BARS if args.lookback is None else args.lookback
     os.makedirs(cfg.DATA_DIR, exist_ok=True)
 
-    # 지지선 파라미터를 기존 스캐너 출력에 맞춰 자동 역산 (data/reference/*.csv)
-    if args.recalibrate and os.path.exists(cfg.AUTOCAL_CACHE):
-        os.remove(cfg.AUTOCAL_CACHE)
-    cal = autocal.apply(cfg)
-
-    uni = uni_mod.build(cfg, force=args.rebuild_universe)
-    tickers = uni["ticker"].dropna().astype(str).tolist()
-    meta = uni.set_index("ticker").to_dict("index")
-
-    # 최신 거래일 확인 (벤치마크 기준)
-    import yfinance as yf
-    try:
-        bm = yf.download(cfg.BENCHMARK, period="10d", interval="1d",
-                         auto_adjust=False, progress=False)
-    except Exception as e:
-        print(f"벤치마크({cfg.BENCHMARK}) 다운로드 예외 — 중단: {e}"); return 2
-    if bm is None or bm.empty:
-        print(f"벤치마크({cfg.BENCHMARK}) 데이터 없음 — 중단"); return 2
-    session = pd.Timestamp(bm.index[-1]).normalize()
-    print(f"최신 거래일: {session.date()}  (티커 {len(tickers)}개)")
+    session = engine.last_complete_session()
+    print(f"확정 일봉: {session.date()} | MODE={cfg.MODE} | 배당조정={cfg.ADJUST_DIVIDENDS} "
+          f"| 신호 나이 ≤ {lookback}봉")
 
     if not args.force and os.path.exists(cfg.RUNLOG_CSV):
         rl = pd.read_csv(cfg.RUNLOG_CSV)
@@ -187,55 +105,96 @@ def main() -> int:
             print("이 세션은 이미 처리됨 — 종료 (--force 로 재실행)")
             return 0
 
-    print("가격 다운로드...")
-    data = download(tickers, cfg.HISTORY_DAYS)
-    print(f"유효 종목 {len(data)}개")
-    if not data:
-        print("\n가격 데이터를 한 종목도 받지 못했습니다 — 스캔 중단.")
-        print("yfinance 다운로드가 전부 실패했습니다. 로그 위쪽의 'Failed downloads'")
-        print("사유를 확인하십시오(의존성 누락, 네트워크 차단, 티커 형식 등).")
-        return 3
+    only = [t.strip().upper().replace(".", "-") for t in args.only.split(",") if t.strip()] \
+        or [t.strip().upper().replace(".", "-") for t in cfg.ONLY_TICKERS]
+    if only:
+        tickers, meta = sorted(set(only)), {}
+    else:
+        uni = uni_mod.build(force=args.rebuild_universe)
+        tickers = sorted(uni["Ticker"].dropna().astype(str).unique())
+        meta = uni.set_index("Ticker").to_dict("index")
 
+    buys, rejects, failed = [], [], []
     run_date = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    buys, rejects, stale = [], [], 0
-    for t, df in data.items():
-        if pd.Timestamp(df.index[-1]).normalize() != session:
-            stale += 1
-            continue
-        row = evaluate(t, df, meta.get(t, {}))
-        row.update(run_date=run_date, session=str(session.date()))
-        if row["reject_reason"] is None:
-            if cooldown_blocked(t, session):
-                row["reject_reason"] = f"cooldown(<{cfg.COOLDOWN_DAYS}d)"
-                rejects.append(row)
-            else:
-                buys.append(row)
-        else:
-            if (not cfg.LOG_REJECTED_ONLY_IF_DIVERGENCE) or row["has_divergence"]:
-                rejects.append(row)
+
+    for start in range(0, len(tickers), cfg.BATCH_SIZE):
+        batch = tickers[start:start + cfg.BATCH_SIZE]
+        try:
+            raw = engine.download(batch)
+        except Exception:
+            raw = pd.DataFrame()
+        for t in batch:
+            try:
+                try:
+                    df = engine.normalize(raw, t, session)
+                except Exception:
+                    df = engine.normalize(engine.download([t]), t, session)
+                d = engine.compute_signals(df)
+                tail = d.tail(lookback + 1).iloc[::-1]
+                for offset, (sig_date, row) in enumerate(tail.iterrows()):
+                    if not (row.strong_label or row.raw_strong):
+                        continue
+                    rec = evaluate(row, t, meta.get(t, {}), sig_date, offset, session)
+                    rec["run_date"] = run_date
+                    (buys if rec["reject_reason"] is None else rejects).append(rec)
+            except Exception as e:
+                failed.append({"티커": t, "오류": str(e)})
+        print(f"  {min(start + cfg.BATCH_SIZE, len(tickers))}/{len(tickers)} "
+              f"| BUY {len(buys)} | 탈락 {len(rejects)} | 실패 {len(failed)}", flush=True)
+        sleep(0.3)
+
+    # 같은 티커가 여러 날짜에 신호를 냈으면 가장 최근 1건만 남긴다
+    def dedup(recs: list[dict]) -> tuple[list[dict], int]:
+        best: dict[str, dict] = {}
+        for r in recs:
+            cur = best.get(r["ticker"])
+            if cur is None or r["bars_ago"] < cur["bars_ago"]:
+                best[r["ticker"]] = r
+        return list(best.values()), len(recs) - len(best)
+
+    buys, dup_b = dedup(buys)
+    rejects, dup_r = dedup(rejects)
+    if dup_b or dup_r:
+        print(f"중복 제거: BUY {dup_b}건 / 탈락 {dup_r}건 (티커당 최근 신호만 유지)")
 
     buys.sort(key=lambda z: -(z["buffer_pct"] or -99))
-    print(f"\nBUY {len(buys)}건 / 탈락기록 {len(rejects)}건 / 최신봉 없음 {stale}건")
-    for b in buys:
-        print(f"  {b['ticker']:<6} {b['close']:>10.2f}  buffer {b['buffer_pct']:>5.2f}%  "
-              f"RSI {b['rsi']:>5.1f}  gap {b['div_rsi_gap']:>4.1f}  {b['sector']}")
+    print(f"\n{'='*72}")
+    print(f"BUY {len(buys)}건 / 신호는 떴으나 탈락 {len(rejects)}건 / 실패 {len(failed)}종목")
+    if buys:
+        print(f"{'티커':<6}{'종가':>10}{'지지선':>10}{'buffer':>9}{'RSI':>7}  {'지지선종류':<11}{'섹터'}")
+        for b in buys:
+            print(f"{b['ticker']:<6}{b['close']:>10.2f}{b['support']:>10.2f}"
+                  f"{b['buffer_pct']:>8.2f}%{b['rsi']:>7.1f}  {b['support_source']:<11}{b['sector']}")
+    if rejects:
+        from collections import Counter
+        cnt = Counter(str(r["reject_reason"]).split("(")[0] for r in rejects)
+        print("\n탈락 사유: " + " / ".join(f"{k} {v}건" for k, v in cnt.most_common()))
 
-    append_csv(cfg.SIGNALS_CSV, buys, SIGNAL_COLS)
+    allbuf = [r["buffer_pct"] for r in buys + rejects if r.get("buffer_pct") is not None]
+    if allbuf:
+        a = np.array(allbuf)
+        print(f"\n[분포 점검] 신호 {len(a)}건 buffer 중위 {np.median(a):+.2f}% / "
+              f"최소 {a.min():+.2f}% / 최대 {a.max():+.2f}%")
+
+    append_csv(cfg.SIGNALS_CSV, buys, COLS)
     append_csv(cfg.REJECTED_CSV, rejects, REJECT_COLS)
     append_csv(cfg.RUNLOG_CSV, [dict(
         run_date=run_date, session=str(session.date()), universe=len(tickers),
-        scanned=len(data) - stale, buys=len(buys), rejects=len(rejects), stale=stale,
-        sup_lookback=cfg.SUPPORT_LOOKBACK, sup_mode=cfg.SUPPORT_DEV_MODE,
-        sup_k=cfg.SUPPORT_DEV_K, cal_mae=(cal or {}).get("mae"),
-    )], ["run_date", "session", "universe", "scanned", "buys", "rejects", "stale",
-         "sup_lookback", "sup_mode", "sup_k", "cal_mae"])
+        buys=len(buys), rejects=len(rejects), failed=len(failed), lookback=lookback,
+    )], ["run_date", "session", "universe", "buys", "rejects", "failed", "lookback"])
+
+    if failed:
+        print(f"\n실패 {len(failed)}종목: " +
+              ", ".join(f['티커'] for f in failed[:15]) + (" ..." if len(failed) > 15 else ""))
+        if len(failed) > len(tickers) * 0.5:
+            print("절반 이상 실패했습니다 — 데이터 소스 문제로 보고 중단합니다.")
+            return 3
 
     if not args.no_email:
         try:
-            import notify
-            notify.send(buys, rejects, session, cfg, cal)
+            notify.send(buys, rejects, session, cfg)
         except Exception as e:
-            print(f"이메일 실패(스캔 결과는 저장됨): {e}")
+            print(f"이메일 실패(결과는 저장됨): {e}")
     return 0
 
 
@@ -246,6 +205,6 @@ if __name__ == "__main__":
         raise
     except Exception:
         import traceback
-        print("\n예기치 못한 오류로 중단했습니다. 아래 스택을 그대로 공유하시면 됩니다.\n")
+        print("\n예기치 못한 오류로 중단했습니다. 아래 스택을 공유해 주십시오.\n")
         traceback.print_exc()
         raise SystemExit(1)
