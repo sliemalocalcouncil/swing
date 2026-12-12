@@ -28,9 +28,10 @@ ALIAS = {
     "kind":   ["지지선 종류", "지지선종류", "support_kind", "kind"],
     "rsi":    ["RSI", "rsi", "RSI(14)"],
 }
-GRID_LOOKBACK = (30, 40, 50, 60, 75, 90, 120)
+GRID_PRICE = ("low", "close")        # 회귀 대상 가격
+GRID_LOOKBACK = (20, 25, 30, 40, 50, 60, 75, 90, 120, 150, 200)
 GRID_MODE = ("downside", "std")
-GRID_K = (0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+GRID_K = (0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0)
 
 
 def _norm(df: pd.DataFrame) -> pd.DataFrame | None:
@@ -141,7 +142,8 @@ def fit(cfg, verbose: bool = True) -> dict | None:
             continue
         if pd.notna(r.get("close")) and abs(float(d["Close"].iloc[pos]) / float(r["close"]) - 1) > 0.002:
             close_mismatch += 1
-        slices.append((d["Low"].iloc[:pos + 1], float(r["support"]), str(r["ticker"])))
+        slices.append((d["Low"].iloc[:pos + 1], d["Close"].iloc[:pos + 1],
+                       float(r["support"]), str(r["ticker"])))
 
     if len(slices) < 4:
         if verbose:
@@ -151,18 +153,19 @@ def fit(cfg, verbose: bool = True) -> dict | None:
         print(f"  주의: 종가 불일치 {close_mismatch}/{len(slices)}건 (분할 미조정 의심)")
 
     results = []
-    for lb, mode, k in itertools.product(GRID_LOOKBACK, GRID_MODE, GRID_K):
+    for price, lb, mode, k in itertools.product(GRID_PRICE, GRID_LOOKBACK, GRID_MODE, GRID_K):
         errs = []
-        for low, ref_sup, _ in slices:
-            if len(low) < lb:
+        for low, close, ref_sup, _ in slices:
+            ser = close if price == "close" else low
+            if len(ser) < lb:
                 continue
-            mine = ind.regression_support(low, lb, mode, k)
+            mine = ind.regression_support(ser, lb, mode, k)
             if np.isfinite(mine) and mine > 0:
                 errs.append((mine / ref_sup - 1.0) * 100.0)
         if len(errs) < 4:
             continue
         e = np.asarray(errs)
-        results.append(dict(lookback=lb, mode=mode, k=k, n=len(errs),
+        results.append(dict(price=price, lookback=lb, mode=mode, k=k, n=len(errs),
                             mae=float(np.mean(np.abs(e))), bias=float(np.mean(e)),
                             p90=float(np.percentile(np.abs(e), 90))))
     if not results:
@@ -173,19 +176,29 @@ def fit(cfg, verbose: bool = True) -> dict | None:
     cal = dict(
         fitted_at=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         fingerprint=_fingerprint(cfg),
-        support_lookback=best["lookback"], support_dev_mode=best["mode"],
-        support_dev_k=best["k"], n=best["n"], mae=round(best["mae"], 4),
+        support_price=best["price"], support_lookback=best["lookback"],
+        support_dev_mode=best["mode"], support_dev_k=best["k"],
+        n=best["n"], mae=round(best["mae"], 4),
         bias=round(best["bias"], 4), p90=round(best["p90"], 4),
         reliable=bool(best["mae"] <= cfg.AUTOCAL_MAX_MAE),
-        runner_up=[{kk: r[kk] for kk in ("lookback", "mode", "k", "mae")} for r in results[1:4]],
+        runner_up=[{kk: r[kk] for kk in ("price", "lookback", "mode", "k", "mae")}
+                   for r in results[1:6]],
+        grid_edge=bool(best["k"] in (GRID_K[0], GRID_K[-1])
+                       or best["lookback"] in (GRID_LOOKBACK[0], GRID_LOOKBACK[-1])),
     )
     os.makedirs(os.path.dirname(cfg.AUTOCAL_CACHE) or ".", exist_ok=True)
     with open(cfg.AUTOCAL_CACHE, "w", encoding="utf-8") as fh:
         json.dump(cal, fh, ensure_ascii=False, indent=2)
 
     if verbose:
-        print(f"  최적: lookback={cal['support_lookback']} mode={cal['support_dev_mode']} "
-              f"K={cal['support_dev_k']}  (MAE {cal['mae']:.2f}% / 편향 {cal['bias']:+.2f}% / n={cal['n']})")
+        print(f"  최적: price={cal['support_price']} lookback={cal['support_lookback']} "
+              f"mode={cal['support_dev_mode']} K={cal['support_dev_k']}  "
+              f"(MAE {cal['mae']:.2f}% / 편향 {cal['bias']:+.2f}% / n={cal['n']})")
+        for r in cal["runner_up"][:3]:
+            print(f"    차점: price={r['price']} lb={r['lookback']} {r['mode']} "
+                  f"K={r['k']} → MAE {r['mae']:.2f}%")
+        if cal.get("grid_edge"):
+            print("  주의: 최적값이 탐색 범위 끝에 걸렸습니다 — 실제 최적은 범위 밖일 수 있습니다.")
         if not cal["reliable"]:
             print(f"  경고: MAE {cal['mae']:.2f}% > 기준 {cfg.AUTOCAL_MAX_MAE}% — "
                   f"buffer 기준({cfg.BUFFER_MIN}%)과 자릿수가 비슷합니다.")
@@ -211,11 +224,12 @@ def apply(cfg, verbose: bool = True) -> dict | None:
     if cal is None:
         cal = fit(cfg, verbose=verbose)
     if cal:
+        cfg.SUPPORT_PRICE = str(cal.get("support_price", "low"))
         cfg.SUPPORT_LOOKBACK = int(cal["support_lookback"])
         cfg.SUPPORT_DEV_MODE = str(cal["support_dev_mode"])
         cfg.SUPPORT_DEV_K = float(cal["support_dev_k"])
         if verbose:
-            print(f"  적용: SUPPORT_LOOKBACK={cfg.SUPPORT_LOOKBACK} "
+            print(f"  적용: PRICE={cfg.SUPPORT_PRICE} LOOKBACK={cfg.SUPPORT_LOOKBACK} "
                   f"MODE={cfg.SUPPORT_DEV_MODE} K={cfg.SUPPORT_DEV_K}")
     return cal
 

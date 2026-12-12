@@ -30,7 +30,8 @@ RSI_MAX = None              # 상한. 42~50이 최선이었으나 표본 부족 
                             # 조이려면 55.0 정도부터 시험해 보십시오.
 
 # ─── 회귀 지지선 ─────────────────────────────────────────────
-SUPPORT_LOOKBACK = 60       # 저가에 OLS 회귀
+SUPPORT_PRICE = "low"       # 회귀 대상: "low"(저가) 또는 "close"(종가)
+SUPPORT_LOOKBACK = 60       # OLS 회귀 구간
 SUPPORT_DEV_MODE = "downside"   # "downside" = 회귀선 아래 잔차 RMS / "std" = 전체 잔차 표준편차
 SUPPORT_DEV_K = 1.0         # 지지선 = 회귀선(현재봉) - K * 편차
 

@@ -66,7 +66,8 @@ def evaluate(t: str, df: pd.DataFrame, meta: dict) -> dict:
     close, low, vol = df["Close"], df["Low"], df["Volume"]
     rsi_s = ind.rsi(close, cfg.RSI_PERIOD)
     bb_lo, bb_mid, bb_up, bb_w = ind.bollinger(close, cfg.BB_PERIOD, cfg.BB_K)
-    sup = ind.regression_support(low, cfg.SUPPORT_LOOKBACK, cfg.SUPPORT_DEV_MODE, cfg.SUPPORT_DEV_K)
+    src_px = close if getattr(cfg, "SUPPORT_PRICE", "low") == "close" else low
+    sup = ind.regression_support(src_px, cfg.SUPPORT_LOOKBACK, cfg.SUPPORT_DEV_MODE, cfg.SUPPORT_DEV_K)
 
     c = float(close.iloc[-1])
     r = float(rsi_s.iloc[-1]) if np.isfinite(rsi_s.iloc[-1]) else float("nan")
@@ -189,6 +190,11 @@ def main() -> int:
     print("가격 다운로드...")
     data = download(tickers, cfg.HISTORY_DAYS)
     print(f"유효 종목 {len(data)}개")
+    if not data:
+        print("\n가격 데이터를 한 종목도 받지 못했습니다 — 스캔 중단.")
+        print("yfinance 다운로드가 전부 실패했습니다. 로그 위쪽의 'Failed downloads'")
+        print("사유를 확인하십시오(의존성 누락, 네트워크 차단, 티커 형식 등).")
+        return 3
 
     run_date = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     buys, rejects, stale = [], [], 0

@@ -19,7 +19,7 @@ NDX_URL = "https://en.wikipedia.org/wiki/Nasdaq-100"
 UA = {"User-Agent": "Mozilla/5.0 (compatible; bb-swing-scanner/1.0)"}
 
 TICKER_COLS = ("Symbol", "Ticker", "Ticker symbol")
-SECTOR_COLS = ("GICS Sector", "ICB Industry", "Sector", "Industry")
+SECTOR_COLS = ("GICS Sector", "ICB Industry", "Sector", "Industry", "ICB Sector")
 NAME_COLS = ("Security", "Company", "Company name")
 
 # ICB / yfinance(Morningstar) → GICS 정규화
@@ -64,31 +64,63 @@ def _read_tables(url: str) -> list[pd.DataFrame]:
     return pd.read_html(io.StringIO(r.text))
 
 
-def _pick(cols: set[str], candidates) -> str | None:
+TICKER_RE = r"^[A-Z][A-Z0-9.\-]{0,6}$"
+
+
+def _flat(c) -> str:
+    """MultiIndex 컬럼도 문자열 하나로."""
+    if isinstance(c, tuple):
+        parts = [str(x).strip() for x in c if str(x).strip() and "Unnamed" not in str(x)]
+        seen, uniq = set(), []
+        for x in parts:
+            if x not in seen:
+                seen.add(x); uniq.append(x)
+        return " ".join(uniq)
+    return str(c).strip()
+
+
+def _pick(cols: dict[str, object], candidates) -> object | None:
     for c in candidates:
         if c in cols:
-            return c
+            return cols[c]
     return None
 
 
+def _ticker_col(t: pd.DataFrame, cols: dict[str, object]):
+    """컬럼명이 아니라 '내용'으로 티커 컬럼을 찾습니다. 위키 헤더가 바뀌어도 버팁니다."""
+    named = _pick(cols, TICKER_COLS)
+    cands = ([named] if named is not None else []) + [c for c in t.columns if c is not named]
+    best, best_hit = None, 0.0
+    for c in cands:
+        v = t[c].astype(str).str.strip().str.upper()
+        hit = v.str.match(TICKER_RE, na=False).mean()
+        # 티커처럼 생긴 값이 80% 이상이고, 값이 거의 안 겹쳐야 함(섹터 컬럼 배제)
+        if hit >= 0.8 and v.nunique() >= 0.9 * len(v) and hit > best_hit:
+            best, best_hit = c, hit
+    return best
+
+
 def _extract(tables: list[pd.DataFrame], src: str, min_rows: int) -> pd.DataFrame | None:
-    """티커 컬럼 + 충분한 행수를 가진 첫 표를 구성원 목록으로 봅니다."""
+    """티커처럼 보이는 컬럼 + 충분한 행수를 가진 가장 큰 표를 구성원 목록으로."""
     best = None
     for t in tables:
-        cols = {str(c).strip() for c in t.columns}
-        tcol = _pick(cols, TICKER_COLS)
-        if not tcol or len(t) < min_rows:
+        if len(t) < min_rows:
+            continue
+        cols = {_flat(c): c for c in t.columns}
+        tcol = _ticker_col(t, cols)
+        if tcol is None:
             continue
         scol = _pick(cols, SECTOR_COLS)
         ncol = _pick(cols, NAME_COLS)
         out = pd.DataFrame({
             "ticker": t[tcol].map(_yf_symbol),
-            "name": t[ncol] if ncol else t[tcol],
-            "sector": t[scol].map(norm_sector) if scol else "Unknown",
+            "name": t[ncol] if ncol is not None else t[tcol],
+            "sector": t[scol].map(norm_sector) if scol is not None else "Unknown",
         })
         out["src"] = src
         out = out[out["ticker"].astype(str).str.match(r"^[A-Z][A-Z0-9\-]{0,6}$", na=False)]
         if len(out) >= min_rows and (best is None or len(out) > len(best)):
+            print(f"    표 채택: {len(out)}행, 컬럼 {list(cols)[:5]}")
             best = out.reset_index(drop=True)
     return best
 
@@ -106,7 +138,7 @@ def fetch_sp500() -> pd.DataFrame | None:
 
 def fetch_nasdaq100() -> pd.DataFrame | None:
     try:
-        d = _extract(_read_tables(NDX_URL), "ndx100", 80)
+        d = _extract(_read_tables(NDX_URL), "ndx100", 50)
     except Exception as e:
         print(f"  NASDAQ-100 조회 실패: {e}")
         return None
