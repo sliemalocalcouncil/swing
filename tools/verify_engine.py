@@ -17,7 +17,7 @@ import pandas as pd
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from scanner import config as cfg   # noqa: E402
-from scanner import engine          # noqa: E402
+from scanner import engine, prices  # noqa: E402
 
 ASOF = pd.Timestamp("2026-12-11")
 
@@ -45,7 +45,6 @@ def main() -> int:
 
     tickers = sorted({r[0] for r in REF})
     print(f"asof {ASOF.date()} 고정 · {len(tickers)}종목 대조\n")
-    raw = engine.download(tickers)
 
     ok = bad = miss = 0
     rows = []
@@ -53,7 +52,7 @@ def main() -> int:
     print("-" * 68)
     for tk, dstr, c_ref, rsi_ref, sup_ref, src_ref, lab_ref in REF:
         try:
-            df = engine.normalize(raw, tk, ASOF)
+            df = prices.load(tk, ASOF)
             d = engine.compute_signals(df)
         except Exception as e:
             print(f"{tk:<6}{dstr:<12}  계산 실패: {e}")

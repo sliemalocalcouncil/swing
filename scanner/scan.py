@@ -24,6 +24,7 @@ if __package__ in (None, ""):   # 직접 실행(python scanner/scan.py) 지원
     __package__ = "scanner"
 
 from . import config as cfg        # noqa: E402
+from . import prices
 from . import engine               # noqa: E402
 from . import universe as uni_mod  # noqa: E402
 from . import notify               # noqa: E402
@@ -99,14 +100,16 @@ def main() -> int:
     print(f"확정 일봉: {session.date()} | MODE={cfg.MODE} | 배당조정={cfg.ADJUST_DIVIDENDS} "
           f"| 신호 나이 ≤ {lookback}봉")
 
-    if not args.force and os.path.exists(cfg.RUNLOG_CSV):
+    only = [t.strip().upper().replace(".", "-") for t in args.only.split(",") if t.strip()] \
+        or [t.strip().upper().replace(".", "-") for t in cfg.ONLY_TICKERS]
+    if not only and not args.force and os.path.exists(cfg.RUNLOG_CSV):
         rl = pd.read_csv(cfg.RUNLOG_CSV)
-        if (rl["session"].astype(str) == str(session.date())).any():
+        completed = ((rl["session"].astype(str) == str(session.date()))
+                     & (rl["universe"] > 0) & (rl["failed"] <= rl["universe"] * 0.5))
+        if completed.any():
             print("이 세션은 이미 처리됨 — 종료 (--force 로 재실행)")
             return 0
 
-    only = [t.strip().upper().replace(".", "-") for t in args.only.split(",") if t.strip()] \
-        or [t.strip().upper().replace(".", "-") for t in cfg.ONLY_TICKERS]
     if only:
         tickers, meta = sorted(set(only)), {}
     else:
@@ -119,16 +122,9 @@ def main() -> int:
 
     for start in range(0, len(tickers), cfg.BATCH_SIZE):
         batch = tickers[start:start + cfg.BATCH_SIZE]
-        try:
-            raw = engine.download(batch)
-        except Exception:
-            raw = pd.DataFrame()
         for t in batch:
             try:
-                try:
-                    df = engine.normalize(raw, t, session)
-                except Exception:
-                    df = engine.normalize(engine.download([t]), t, session)
+                df = prices.load(t, session)
                 d = engine.compute_signals(df)
                 tail = d.tail(lookback + 1).iloc[::-1]
                 for offset, (sig_date, row) in enumerate(tail.iterrows()):
@@ -138,7 +134,9 @@ def main() -> int:
                     rec["run_date"] = run_date
                     (buys if rec["reject_reason"] is None else rejects).append(rec)
             except Exception as e:
-                failed.append({"티커": t, "오류": str(e)})
+                failed.append({"티커": t, "오류": f"{type(e).__name__}: {str(e)[:160]}"})
+                if len(failed) <= 5:
+                    print(f"{t} 실패: {failed[-1]['오류']}", flush=True)
         print(f"  {min(start + cfg.BATCH_SIZE, len(tickers))}/{len(tickers)} "
               f"| BUY {len(buys)} | 탈락 {len(rejects)} | 실패 {len(failed)}", flush=True)
         sleep(0.3)
@@ -176,19 +174,23 @@ def main() -> int:
         print(f"\n[분포 점검] 신호 {len(a)}건 buffer 중위 {np.median(a):+.2f}% / "
               f"최소 {a.min():+.2f}% / 최대 {a.max():+.2f}%")
 
-    append_csv(cfg.SIGNALS_CSV, buys, COLS)
-    append_csv(cfg.REJECTED_CSV, rejects, REJECT_COLS)
-    append_csv(cfg.RUNLOG_CSV, [dict(
-        run_date=run_date, session=str(session.date()), universe=len(tickers),
-        buys=len(buys), rejects=len(rejects), failed=len(failed), lookback=lookback,
-    )], ["run_date", "session", "universe", "buys", "rejects", "failed", "lookback"])
-
     if failed:
         print(f"\n실패 {len(failed)}종목: " +
               ", ".join(f['티커'] for f in failed[:15]) + (" ..." if len(failed) > 15 else ""))
         if len(failed) > len(tickers) * 0.5:
-            print("절반 이상 실패했습니다 — 데이터 소스 문제로 보고 중단합니다.")
+            print("절반 초과 실패했습니다 — 데이터 소스 문제로 보고 중단합니다.")
             return 3
+
+    if not tickers:
+        raise RuntimeError("스캔 대상 없음")
+    # A ticker-only test must not mark the whole session complete.
+    if not only:
+        append_csv(cfg.SIGNALS_CSV, buys, COLS)
+        append_csv(cfg.REJECTED_CSV, rejects, REJECT_COLS)
+        append_csv(cfg.RUNLOG_CSV, [dict(
+            run_date=run_date, session=str(session.date()), universe=len(tickers),
+            buys=len(buys), rejects=len(rejects), failed=len(failed), lookback=lookback,
+        )], ["run_date", "session", "universe", "buys", "rejects", "failed", "lookback"])
 
     if not args.no_email:
         try:

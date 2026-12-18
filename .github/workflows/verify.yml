@@ -1,10 +1,20 @@
 name: Verify Engine
 
 # 이식한 엔진이 원본 Colab 노트북과 같은 값을 내는지 대조합니다.
-# 수동 실행 전용. 코드를 고친 뒤에는 반드시 한 번 돌려 보세요.
+# 운영 데이터 커밋은 제외하고 스캐너 변경만 검증합니다.
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'scanner/**'
+      - 'tools/verify_engine.py'
+      - 'test_scan.py'
+      - '.github/workflows/verify.yml'
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -20,6 +30,8 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: 오프라인 셀프테스트
-        run: python tools/selftest.py
+        run: |
+          python tools/selftest.py
+          python -m unittest -v test_scan
       - name: 원본 노트북 11건 대조
         run: python tools/verify_engine.py --filters
